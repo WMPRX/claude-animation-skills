@@ -1,0 +1,500 @@
+<!doctype html>
+<html lang="tr"><head><meta charset="utf-8">
+<style>
+@font-face{font-family:'Inter';font-weight:700;src:url(fonts/inter-700-normal.woff2) format('woff2')}
+*{margin:0;padding:0;box-sizing:border-box}
+html,body{width:1080px;height:1920px;overflow:hidden;background:#bfe3f2}
+#root{position:relative;width:1080px;height:1920px;overflow:hidden;background:#bfe3f2;font-family:'Inter',sans-serif}
+#c{position:absolute;left:0;top:0;width:1080px;height:1920px;display:block;image-rendering:pixelated;image-rendering:crisp-edges}
+.cap{position:absolute;left:40px;width:1000px;top:1272px;text-align:center;font:700 52px/1.1 'Inter';color:#fff21a;letter-spacing:.03em;
+  visibility:hidden;white-space:nowrap;
+  text-shadow:-3px -3px 0 #000,3px -3px 0 #000,-3px 3px 0 #000,3px 3px 0 #000,0 -3px 0 #000,0 3px 0 #000,-3px 0 0 #000,3px 0 0 #000,0 4px 0 #000}
+#pop{position:absolute;left:0;width:1080px;top:330px;text-align:center;font:700 190px/1 'Inter';color:#ff3b2a;visibility:hidden;letter-spacing:.04em;
+  text-shadow:-6px -6px 0 #000,6px -6px 0 #000,-6px 6px 0 #000,6px 6px 0 #000,0 -6px 0 #000,0 6px 0 #000,-6px 0 0 #000,6px 0 0 #000,0 9px 0 #000}
+#flash{position:absolute;left:0;top:0;width:1080px;height:1920px;background:#fff;opacity:0;pointer-events:none}
+</style>
+<script type="importmap">{"imports":{"three":"./vendor/three/three.module.js","three/addons/":"./vendor/three/addons/"}}</script>
+</head>
+<body>
+<div id="root" data-composition-id="main" data-start="0" data-duration="__DURATION__" data-fps="30" data-width="1080" data-height="1920">
+<canvas id="c" width="360" height="640"></canvas>
+<div id="flash"></div>
+<div id="pop">AY!</div>
+<div class="cap" id="cap"></div>
+<script type="module">
+import * as THREE from "three";
+
+// Low-poly (PS1) "Arı sokması": a boy, a bee, one sting, and what to do about it. 40 s.
+// Internal render 360x640, shown 3x with nearest-neighbour upscaling; vertex snapping + 15-bit dither in every material.
+const SPEC = __SPEC__;
+const RW = 360, RH = 640, DUR = Number(document.getElementById('root').dataset.duration);
+let seed = 2024;
+const rnd = () => { seed |= 0; seed = seed + 0x6D2B79F5 | 0; let t = Math.imul(seed ^ seed >>> 15, 1 | seed); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; };
+const clamp = (x, a, b) => Math.min(b, Math.max(a, x));
+const smooth = (a, b, x) => { const t = clamp((x - a) / (b - a), 0, 1); return t * t * (3 - 2 * t); };
+const lerp = (a, b, k) => a + (b - a) * k;
+const V = (x, y, z) => new THREE.Vector3(x, y, z);
+
+const renderer = new THREE.WebGLRenderer({ canvas: document.getElementById('c'), antialias: false });
+renderer.setPixelRatio(1); renderer.setSize(RW, RH, false);
+const scene = new THREE.Scene();
+const FOG = 0xbfe3f2;
+scene.background = new THREE.Color(FOG);
+scene.fog = new THREE.Fog(FOG, 16, 58);
+const camera = new THREE.PerspectiveCamera(52, RW / RH, 0.05, 140);
+
+// ------------------------------------------------------------ PS1 shader patch
+const SNX = (RW / 2).toFixed(1), SNY = (RH / 2).toFixed(1);
+function ps1(m) {
+  m.onBeforeCompile = (sh) => {
+    sh.vertexShader = sh.vertexShader.replace('#include <project_vertex>', `#include <project_vertex>
+      if (gl_Position.w > 0.0) { vec2 sn = vec2(${SNX}, ${SNY});
+        gl_Position.xy = floor(gl_Position.xy / gl_Position.w * sn + 0.5) / sn * gl_Position.w; }`);
+    sh.fragmentShader = sh.fragmentShader.replace('#include <dithering_fragment>', `#include <dithering_fragment>
+      { const float BY[16] = float[16](0.,8.,2.,10.,12.,4.,14.,6.,3.,11.,1.,9.,15.,7.,13.,5.);
+        ivec2 q = ivec2(mod(gl_FragCoord.xy, 4.0));
+        float th = (BY[q.x + q.y * 4] + 0.5) / 16.0 - 0.5;
+        gl_FragColor.rgb = clamp(floor(gl_FragColor.rgb * 31.0 + th + 0.5) / 31.0, 0.0, 1.0); }`);
+  };
+  m.customProgramCacheKey = () => 'ps1';
+  return m;
+}
+const lam = (o) => ps1(new THREE.MeshLambertMaterial(Object.assign({ flatShading: true }, o)));
+const basic = (o) => ps1(new THREE.MeshBasicMaterial(o));
+
+// ------------------------------------------------------------ pixel textures
+function tex(w, h, draw) {
+  const cv = document.createElement('canvas'); cv.width = w; cv.height = h;
+  const g = cv.getContext('2d'); g.imageSmoothingEnabled = false; draw(g, w, h);
+  const t = new THREE.CanvasTexture(cv);
+  t.magFilter = THREE.NearestFilter; t.minFilter = THREE.NearestFilter; t.generateMipmaps = false;
+  t.wrapS = t.wrapT = THREE.RepeatWrapping; t.colorSpace = THREE.SRGBColorSpace;
+  return t;
+}
+const rgbOf = (h) => [(h >> 16) & 255, (h >> 8) & 255, h & 255];
+const col = (h, k = 1) => { const [r, g, b] = rgbOf(h); return `rgb(${clamp(r * k, 0, 255) | 0},${clamp(g * k, 0, 255) | 0},${clamp(b * k, 0, 255) | 0})`; };
+const px = (g, x, y, c, w = 1, h = 1) => { g.fillStyle = c; g.fillRect(x, y, w, h); };
+const noise = (g, x0, y0, w, h, base, j) => { for (let y = y0; y < y0 + h; y++) for (let x = x0; x < x0 + w; x++) px(g, x, y, col(base, 1 + (rnd() * 2 - 1) * j)); };
+function uvs(geo, sx, sy) { const a = geo.attributes.uv; for (let i = 0; i < a.count; i++) a.setXY(i, a.getX(i) * sx, a.getY(i) * sy); return geo; }
+
+const T = {};
+T.grass = tex(32, 32, (g) => {
+  noise(g, 0, 0, 32, 32, 0x69b04a, .08);
+  for (let k = 0; k < 90; k++) px(g, rnd() * 32 | 0, rnd() * 31 | 0, col(rnd() < .5 ? 0x4f9a3a : 0x86c95a), 1, 1 + (rnd() * 2 | 0));
+});
+T.sky = tex(8, 64, (g) => {
+  const st = [0x5aa4ea, 0x6ab0ee, 0x7cbcf0, 0x92c9f2, 0xa9d5f3, 0xbfe0f4, 0xd2ebf6, 0xe4f3f8];
+  for (let y = 0; y < 64; y++) for (let x = 0; x < 8; x++) { const f = y / 63 * 7 + (((x + y) & 1) ? .3 : -.3); px(g, x, y, col(st[clamp(Math.round(f), 0, 7)])); }
+});
+T.shirt = tex(16, 16, (g) => {
+  noise(g, 0, 0, 16, 16, 0xe2553a, .05);
+  for (let y = 2; y < 16; y += 5) px(g, 0, y, col(0xfff0d8), 16, 2);
+});
+T.denim = tex(8, 8, (g) => { noise(g, 0, 0, 8, 8, 0x3b62b4, .07); });
+T.hair = tex(8, 8, (g) => { noise(g, 0, 0, 8, 8, 0x6b4224, .12); });
+T.bark = tex(16, 16, (g) => { for (let x = 0; x < 16; x++) for (let y = 0; y < 16; y++) px(g, x, y, col(x % 5 === 0 ? 0x4a3020 : 0x6e4a2c, .9 + rnd() * .2)); });
+T.wood = tex(32, 32, (g) => {
+  for (let y = 0; y < 32; y++) { const b = [0xb98a55, 0xa97a48, 0xc29360, 0xb08150][(y / 8) | 0]; for (let x = 0; x < 32; x++) px(g, x, y, col(b, .92 + rnd() * .12)); }
+  for (let y = 7; y < 32; y += 8) for (let x = 0; x < 32; x++) px(g, x, y, col(0x6a4a28));
+});
+T.card = tex(16, 10, (g) => { px(g, 0, 0, col(0xe9f1ff), 16, 10); px(g, 0, 2, col(0x2f5fd0), 16, 3); px(g, 2, 7, col(0x9aa8c8), 6, 1); px(g, 11, 6, col(0xf0b020), 3, 2); });
+T.ice = tex(16, 16, (g) => { noise(g, 0, 0, 16, 16, 0x9fd8f2, .06); for (let k = 0; k < 12; k++) px(g, rnd() * 16 | 0, rnd() * 16 | 0, col(0xf2fbff)); px(g, 0, 0, col(0x5aa6d0), 16, 1); px(g, 0, 15, col(0x5aa6d0), 16, 1); });
+T.sunC = tex(8, 8, (g) => { noise(g, 0, 0, 8, 8, 0x5a3818, .15); });
+
+// --- boy's faces: 24x24, skin included (this is the head's front plane)
+const SKIN = 0xf3bf94;
+function faceTex(kind) {
+  return tex(24, 24, (g) => {
+    noise(g, 0, 0, 24, 24, SKIN, .015);
+    const D = col(0x2a1810), R = col(0xc23a3a), P = col(0xf09a8c), W = col(0xffffff), B = col(0x5ab4f0);
+    const eyeL = 6, eyeR = 15;
+    if (kind === 'smile') {
+      px(g, eyeL, 9, D, 3, 4); px(g, eyeR, 9, D, 3, 4); px(g, eyeL, 9, W, 1, 1); px(g, eyeR, 9, W, 1, 1);
+      px(g, 4, 14, P, 3, 2); px(g, 17, 14, P, 3, 2);
+      px(g, 8, 16, D, 1, 1); px(g, 9, 17, D, 6, 1); px(g, 15, 16, D, 1, 1);
+    } else if (kind === 'curious') {
+      px(g, eyeL - 1, 8, W, 5, 6); px(g, eyeR - 1, 8, W, 5, 6); px(g, eyeL + 1, 10, D, 2, 3); px(g, eyeR + 1, 10, D, 2, 3);
+      px(g, eyeL - 1, 6, D, 5, 1); px(g, eyeR - 1, 5, D, 5, 1);
+      px(g, 11, 17, D, 2, 2);
+    } else if (kind === 'worry') {
+      px(g, eyeL - 1, 8, W, 5, 6); px(g, eyeR - 1, 8, W, 5, 6); px(g, eyeL + 1, 10, D, 2, 3); px(g, eyeR + 1, 10, D, 2, 3);
+      for (let i = 0; i < 4; i++) { px(g, eyeL - 1 + i, 7 - (i < 2 ? 0 : 0) - (3 - i) * 0 - (i), D); px(g, eyeR + 4 - i, 7 - i, D); }
+      px(g, 9, 18, D, 1, 1); px(g, 10, 17, D, 4, 1); px(g, 14, 18, D, 1, 1);
+    } else if (kind === 'pain') {
+      for (let i = 0; i < 4; i++) { px(g, eyeL - 1 + i, 8 + i, D, 1, 1); px(g, eyeL - 1 + i, 14 - i, D, 1, 1); px(g, eyeR + 4 - i, 8 + i, D, 1, 1); px(g, eyeR + 4 - i, 14 - i, D, 1, 1); }
+      px(g, 6, 5, D, 5, 1); px(g, 14, 5, D, 5, 1);
+      px(g, 8, 15, D, 8, 6); px(g, 9, 16, R, 6, 4); px(g, 10, 18, P, 4, 2); px(g, 2, 13, B, 1, 3); px(g, 21, 13, B, 1, 3);
+    } else if (kind === 'sad') {
+      px(g, eyeL, 9, D, 3, 4); px(g, eyeR, 9, D, 3, 4); px(g, eyeL, 9, W, 1, 1); px(g, eyeR, 9, W, 1, 1);
+      px(g, eyeL, 14, B, 1, 3); px(g, eyeR + 2, 14, B, 1, 3);
+      px(g, eyeL - 1, 7, D, 3, 1); px(g, eyeR + 1, 7, D, 3, 1);
+      px(g, 9, 18, D, 1, 1); px(g, 10, 17, D, 4, 1); px(g, 14, 18, D, 1, 1);
+    } else if (kind === 'relief') {
+      for (const x0 of [eyeL - 1, eyeR - 1]) { px(g, x0, 11, D, 1, 1); px(g, x0 + 1, 10, D, 1, 1); px(g, x0 + 2, 10, D, 1, 1); px(g, x0 + 3, 10, D, 1, 1); px(g, x0 + 4, 11, D, 1, 1); }
+      px(g, 4, 14, P, 3, 2); px(g, 17, 14, P, 3, 2);
+      px(g, 8, 16, D, 1, 1); px(g, 9, 17, D, 6, 1); px(g, 15, 16, D, 1, 1); px(g, 10, 18, R, 4, 1);
+    }
+  });
+}
+const FACE = {}; for (const k of ['smile', 'curious', 'worry', 'pain', 'sad', 'relief']) FACE[k] = faceTex(k);
+
+// ------------------------------------------------------------ helpers
+const box = (parent, w, h, d, mat, x, y, z, rx = 0, ry = 0, rz = 0) => {
+  const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), mat);
+  m.position.set(x, y, z); m.rotation.set(rx, ry, rz); parent.add(m); return m;
+};
+const plane = (parent, w, h, mat, x, y, z, rx = 0, ry = 0, sx = 1, sy = 1) => {
+  const m = new THREE.Mesh(uvs(new THREE.PlaneGeometry(w, h), sx, sy), mat);
+  m.position.set(x, y, z); m.rotation.set(rx, ry, 0); parent.add(m); return m;
+};
+const cone = (parent, r, h, seg, mat, x, y, z) => { const m = new THREE.Mesh(new THREE.ConeGeometry(r, h, seg), mat); m.position.set(x, y, z); parent.add(m); return m; };
+
+// ------------------------------------------------------------ lights
+scene.add(new THREE.HemisphereLight(0xd6ecff, 0x5d7a3a, 1.75));
+const sun = new THREE.DirectionalLight(0xfff0c8, 1.45); sun.position.set(5, 9, 5); scene.add(sun);
+const fillL = new THREE.DirectionalLight(0xffd9a8, 0.35); fillL.position.set(-6, 2, 4); scene.add(fillL);
+
+// ------------------------------------------------------------ the world
+const M = {
+  grass: lam({ map: T.grass }), skyM: basic({ map: T.sky, fog: false }), stem: lam({ color: 0x3f8a36 }), shirt: lam({ map: T.shirt }), denim: lam({ map: T.denim }),
+  skin: lam({ color: SKIN, emissive: 0x2a1a10 }), hair: lam({ map: T.hair }), shoe: lam({ color: 0x8a4a28 }), sock: lam({ color: 0xf4efe0 }),
+  bark: lam({ map: T.bark }), leaf1: lam({ color: 0x2f7d3a }), leaf2: lam({ color: 0x418f42 }), wood: lam({ map: T.wood }),
+  hill1: lam({ color: 0x6aa84a }), hill2: lam({ color: 0x5c9a52 }), hill3: lam({ color: 0x74b062 }),
+  cloud: basic({ color: 0xffffff }), cloudS: basic({ color: 0xdbe9f6 }), sunM: basic({ color: 0xfff6b0, fog: false }), sunH: basic({ color: 0xffeaa0, fog: false, transparent: true, opacity: .35 }),
+  petalY: lam({ color: 0xffd21e, emissive: 0x6a5200 }), centre: lam({ map: T.sunC }),
+};
+// sky backdrop + ground
+plane(scene, 260, 120, M.skyM, 0, 38, -75, 0, 0, 1, 1);
+plane(scene, 220, 220, M.grass, 0, 0, -30, -Math.PI / 2, 0, 110, 110);
+// sun + clouds
+{
+  const s = new THREE.Mesh(new THREE.CircleGeometry(4.2, 8), M.sunM); s.position.set(-16, 24, -68); scene.add(s);
+  const h = new THREE.Mesh(new THREE.CircleGeometry(7.5, 8), M.sunH); h.position.set(-16, 24, -68.5); scene.add(h);
+}
+const clouds = [];
+for (let i = 0; i < 6; i++) {
+  const g = new THREE.Group(); const x0 = -34 + i * 13 + rnd() * 5, y = 19 + rnd() * 9, z = -52 - rnd() * 8; g.position.set(x0, y, z); scene.add(g);
+  const n = 3 + (rnd() * 3 | 0);
+  for (let k = 0; k < n; k++) { const w = 4 + rnd() * 4; box(g, w, 1.5 + rnd(), 1.8, k % 2 ? M.cloud : M.cloudS, (k - n / 2) * 3.1, rnd() * .8, 0); }
+  clouds.push({ g, x0 });
+}
+// hills
+for (const [x, z, sx, sy, sz, m] of [[-30, -44, 22, 7, 9, M.hill1], [-6, -52, 28, 9, 10, M.hill2], [24, -46, 24, 8, 9, M.hill3], [48, -58, 30, 11, 10, M.hill1], [-56, -55, 26, 9, 9, M.hill3], [8, -34, 16, 3.6, 6, M.hill2]]) {
+  const h = new THREE.Mesh(new THREE.SphereGeometry(1, 7, 4, 0, Math.PI * 2, 0, Math.PI / 2), m); h.scale.set(sx, sy, sz); h.position.set(x, -0.2, z); scene.add(h);
+}
+// trees
+function tree(x, z, s = 1) {
+  const g = new THREE.Group(); g.position.set(x, 0, z); g.scale.setScalar(s); scene.add(g);
+  box(g, 0.5, 1.6, 0.5, M.bark, 0, 0.8, 0);
+  cone(g, 1.7, 2.4, 6, M.leaf1, 0, 2.5, 0); cone(g, 1.35, 2.0, 6, M.leaf2, 0, 3.6, 0); cone(g, 0.9, 1.5, 6, M.leaf1, 0, 4.5, 0);
+}
+for (const [x, z, s] of [[-7.5, -7, 1.1], [-12, -12, 1.3], [-4, -15, 1.0], [6.5, -13, 1.2], [11, -9, 1.0], [14.5, -16, 1.4], [-17, -18, 1.5], [1.5, -22, 1.4], [-9, -26, 1.6], [10, -26, 1.5], [20, -24, 1.4], [-23, -28, 1.6]]) tree(x, z, s);
+// fence
+for (let x = -13; x <= 13; x += 1.6) { box(scene, 0.16, 1.0, 0.16, M.wood, x, 0.5, -5.2); }
+box(scene, 28, 0.12, 0.08, M.wood, 0, 0.78, -5.17); box(scene, 28, 0.12, 0.08, M.wood, 0, 0.42, -5.17);
+// flowers (instanced) around the meadow, none on the boy's path
+{
+  const N = 320, cols = [0xffffff, 0xffe45a, 0xff8fb8, 0xe8403a, 0xb48cff, 0xff9a3a];
+  const stems = new THREE.InstancedMesh(new THREE.BoxGeometry(0.02, 0.28, 0.02), M.stem, N);
+  const heads = new THREE.InstancedMesh(new THREE.BoxGeometry(0.11, 0.05, 0.11), lam({ color: 0xffffff }), N);
+  const m4 = new THREE.Matrix4(), c = new THREE.Color();
+  let n = 0;
+  while (n < N) {
+    const x = -10 + rnd() * 22, z = -4.6 + rnd() * 10.6;
+    if (Math.abs(x) < 0.7 && z > -5.5 && z < 0.8) continue;
+    if (Math.hypot(x - 3, z + 1.6) < 0.8) continue;
+    const h = 0.22 + rnd() * 0.16;
+    m4.makeTranslation(x, h / 2, z); stems.setMatrixAt(n, m4);
+    m4.makeRotationY(rnd() * 3); m4.setPosition(x, h + 0.02, z); heads.setMatrixAt(n, m4);
+    c.setHex(cols[(rnd() * cols.length) | 0]); heads.setColorAt(n, c); n++;
+  }
+  scene.add(stems, heads);
+}
+// the sunflower the bee lives in
+const SF = V(3.0, 0, -1.6);
+{
+  const g = new THREE.Group(); g.position.copy(SF); scene.add(g);
+  box(g, 0.07, 1.0, 0.07, M.stem, 0, 0.5, 0);
+  box(g, 0.34, 0.05, 0.14, M.stem, -0.2, 0.42, 0.02, 0, 0, 0.5); box(g, 0.34, 0.05, 0.14, M.stem, 0.2, 0.55, 0.0, 0, 0, -0.5);
+  const hd = new THREE.Group(); hd.position.set(0, 1.0, 0.04); hd.rotation.x = -0.25; g.add(hd);
+  const petals = new THREE.Mesh(new THREE.CylinderGeometry(0.46, 0.46, 0.06, 10), M.petalY); petals.rotation.x = Math.PI / 2; hd.add(petals);
+  const centre = new THREE.Mesh(new THREE.CylinderGeometry(0.22, 0.22, 0.09, 8), M.centre); centre.rotation.x = Math.PI / 2; centre.position.z = 0.03; hd.add(centre);
+}
+// shadow blobs
+const blob = (x, z, r, o = .3) => { const m = new THREE.Mesh(new THREE.CircleGeometry(r, 8), basic({ color: 0x000000, transparent: true, opacity: o, depthWrite: false })); m.rotation.x = -Math.PI / 2; m.position.set(x, 0.01, z); scene.add(m); return m; };
+const boyShadow = blob(0, 0, 0.38, 0.28);
+
+// ------------------------------------------------------------ the boy (faces +z)
+const L1 = 0.27, L2 = 0.25;
+const boy = new THREE.Group(); scene.add(boy);
+const skinA = lam({ color: SKIN, emissive: 0x2a1a10 });          // the stung hand gets its own material (swells and reddens)
+// legs
+const legs = [];
+for (const s of [-1, 1]) {
+  const lg = new THREE.Group(); lg.position.set(s * 0.1, 0.5, 0); boy.add(lg);
+  box(lg, 0.17, 0.2, 0.17, M.denim, 0, -0.1, 0); box(lg, 0.12, 0.2, 0.12, M.skin, 0, -0.3, 0);
+  box(lg, 0.13, 0.05, 0.13, M.sock, 0, -0.43, 0); box(lg, 0.14, 0.07, 0.22, M.shoe, 0, -0.465, 0.04);
+  legs.push(lg);
+}
+box(boy, 0.4, 0.14, 0.24, M.denim, 0, 0.55, 0);
+box(boy, 0.42, 0.42, 0.25, M.shirt, 0, 0.77, 0);
+box(boy, 0.12, 0.07, 0.12, M.skin, 0, 1.0, 0);
+// arms (two-bone IK, shoulder pivots direct children of the boy)
+function makeArm(side, skinMat) {
+  const sh = new THREE.Group(); sh.position.set(side * 0.27, 0.93, 0); boy.add(sh);
+  box(sh, 0.14, L1, 0.14, M.shirt, 0, -L1 / 2, 0);
+  const el = new THREE.Group(); el.position.y = -L1; sh.add(el);
+  box(el, 0.1, L2, 0.1, M.skin, 0, -L2 / 2, 0);
+  const hand = new THREE.Group(); hand.position.y = -L2; el.add(hand);
+  box(hand, 0.12, 0.12, 0.12, skinMat, 0, 0, 0);
+  return { sh, el, hand, side };
+}
+const armA = makeArm(+1, skinA), armB = makeArm(-1, M.skin);
+const DOWN = V(0, -1, 0);
+const _d = V(0, 0, 0), _e = V(0, 0, 0), _p = V(0, 0, 0), _q = new THREE.Quaternion();
+function ik(arm, t3) {
+  const s = arm.sh.position;
+  _d.copy(t3).sub(s); let D = clamp(_d.length(), 0.1, L1 + L2 - 0.004); _d.normalize();
+  const a = (L1 * L1 - L2 * L2 + D * D) / (2 * D), h = Math.sqrt(Math.max(L1 * L1 - a * a, 0));
+  _p.set(arm.side * 0.7, -0.35, -0.8); _p.addScaledVector(_d, -_p.dot(_d)).normalize();
+  _e.copy(s).addScaledVector(_d, a).addScaledVector(_p, h);
+  const up = _e.clone().sub(s).normalize();
+  arm.sh.quaternion.setFromUnitVectors(DOWN, up);
+  const tip = s.clone().addScaledVector(_d, D);
+  const fd = tip.sub(_e).normalize().applyQuaternion(_q.copy(arm.sh.quaternion).invert());
+  arm.el.quaternion.setFromUnitVectors(DOWN, fd);
+}
+// head
+const head = new THREE.Group(); head.position.set(0, 1.04, 0); boy.add(head);
+const faceMat = lam({ map: FACE.smile, emissive: 0x3a2418 });
+box(head, 0.34, 0.34, 0.34, M.skin, 0, 0.19, 0);
+const facePlane = new THREE.Mesh(new THREE.PlaneGeometry(0.32, 0.32), faceMat); facePlane.position.set(0, 0.19, 0.1715); head.add(facePlane);
+box(head, 0.37, 0.1, 0.37, M.hair, 0, 0.38, 0); box(head, 0.37, 0.24, 0.07, M.hair, 0, 0.27, -0.15);
+box(head, 0.06, 0.2, 0.3, M.hair, -0.17, 0.3, 0); box(head, 0.06, 0.2, 0.3, M.hair, 0.17, 0.3, 0);
+box(head, 0.2, 0.06, 0.06, M.hair, 0, 0.35, 0.17);
+box(head, 0.05, 0.08, 0.04, M.skin, -0.195, 0.17, 0); box(head, 0.05, 0.08, 0.04, M.skin, 0.195, 0.17, 0);
+
+// the card, the ice pack, the stinger
+const cardMesh = box(scene, 0.2, 0.012, 0.125, lam({ map: T.card }), 0, 0, 0); cardMesh.visible = false;
+const iceMesh = box(scene, 0.17, 0.09, 0.12, lam({ map: T.ice, emissive: 0x203040 }), 0, 0, 0); iceMesh.visible = false;
+const stingerG = new THREE.Group(); scene.add(stingerG); stingerG.visible = false;
+{ const c = cone(stingerG, 0.012, 0.09, 4, lam({ color: 0x2a1c10 }), 0, -0.04, 0); c.rotation.x = Math.PI; box(stingerG, 0.03, 0.025, 0.03, lam({ color: 0xe8e0c0 }), 0, 0.01, 0); }
+const sparks = [];
+for (let i = 0; i < 14; i++) { const m = box(scene, 0.03, 0.03, 0.03, basic({ color: i % 2 ? 0xffe23a : 0xff5a2a }), 0, 0, 0); m.visible = false; sparks.push({ m, dir: V(rnd() * 2 - 1, rnd() * 1.4 + 0.2, rnd() * 2 - 1).normalize().multiplyScalar(0.9 + rnd() * 1.2) }); }
+
+// ------------------------------------------------------------ bees
+const bmat = { yel: lam({ color: 0xffcf1a, emissive: 0x6a4a00 }), blk: lam({ color: 0x1c1410 }), wing: basic({ color: 0xf4fbff, transparent: true, opacity: 0.7, side: THREE.DoubleSide, depthWrite: false }), eye: basic({ color: 0xffffff }), sting: lam({ color: 0x3a2a1a }) };
+function makeBee() {
+  const g = new THREE.Group(); const b = new THREE.Group(); b.scale.setScalar(1.6); g.add(b);
+  box(b, 0.075, 0.075, 0.075, bmat.blk, 0, 0, 0.095);
+  box(b, 0.02, 0.02, 0.012, bmat.eye, -0.03, 0.012, 0.135); box(b, 0.02, 0.02, 0.012, bmat.eye, 0.03, 0.012, 0.135);
+  box(b, 0.01, 0.05, 0.01, bmat.blk, -0.02, 0.06, 0.15, 0.7); box(b, 0.01, 0.05, 0.01, bmat.blk, 0.02, 0.06, 0.15, 0.7);
+  box(b, 0.1, 0.1, 0.085, bmat.yel, 0, 0.005, 0.02);
+  box(b, 0.098, 0.098, 0.04, bmat.blk, 0, 0, -0.045); box(b, 0.092, 0.092, 0.04, bmat.yel, 0, -0.002, -0.085);
+  box(b, 0.08, 0.08, 0.04, bmat.blk, 0, -0.005, -0.125); box(b, 0.056, 0.056, 0.03, bmat.yel, 0, -0.01, -0.16);
+  const st = cone(b, 0.012, 0.05, 4, bmat.sting, 0, -0.012, -0.2); st.rotation.x = -Math.PI / 2;
+  const wings = [];
+  for (const s of [-1, 1]) {
+    const p = new THREE.Group(); p.position.set(s * 0.03, 0.055, 0.02); b.add(p);
+    const w = new THREE.Mesh(new THREE.PlaneGeometry(0.13, 0.06), bmat.wing); w.rotation.x = -Math.PI / 2; w.position.x = s * 0.065; p.add(w);
+    wings.push({ p, s });
+  }
+  scene.add(g); return { g, b, wings, st };
+}
+const bee1 = makeBee(), bee2 = makeBee();
+
+// ------------------------------------------------------------ timeline (pure functions of t)
+const BOYZ = -0.5;
+const ease = (x) => x * x * (3 - 2 * x);
+function track(keys, t) {
+  if (t <= keys[0][0]) return keys[0][1].slice();
+  for (let i = 0; i < keys.length - 1; i++) {
+    const [t0, a, mode] = keys[i], [t1, b] = keys[i + 1];
+    if (t < t1) { let k = (t - t0) / (t1 - t0); k = mode === 'in' ? k * k * k : mode === 'out' ? 1 - (1 - k) ** 3 : ease(k); return a.map((v, j) => lerp(v, b[j], k)); }
+  }
+  return keys[keys.length - 1][1].slice();
+}
+const WALK0 = 0.3, WALK1 = 4.0;
+function walkK(t) { const k = clamp((t - WALK0) / (WALK1 - WALK0), 0, 1); return 0.55 * k + 0.45 * ease(k); }
+function boyPos(t) {
+  const z = lerp(-5.2, BOYZ, walkK(t));
+  let y = 0;
+  const j = t - 21.0; if (j > 0 && j < 0.38) y += 0.26 * Math.sin(Math.PI * j / 0.38);
+  const h = t - 21.5; if (h > 0 && h < 2.6) y += 0.1 * Math.abs(Math.sin(h * 8.5)) * (1 - smooth(1.2, 2.6, h));
+  return V(0, y, z);
+}
+const walkPhase = (t) => walkK(t) * 40;                      // radians of leg cycle
+const walkAmp = (t) => smooth(WALK0, WALK0 + 0.3, t) * (1 - smooth(3.7, 4.1, t));
+
+const REST_A = [0.30, 0.38, 0.02], REST_B = [-0.30, 0.38, 0.02];
+const H_A = [0.10, 0.94, 0.38], H_SCRAPE = [0.02, 0.94, 0.38], H_ICE = [0.06, 0.9, 0.38];
+const KA = [[0, REST_A], [9.6, REST_A], [10.5, [0.34, 1.0, 0.2]], [10.8, [0.36, 1.3, 0.22]], [13.6, [0.36, 1.26, 0.22]], [14.8, H_A], [20.8, H_A],
+  [21.4, [0.12, 0.70, 0.26]], [27.8, [0.12, 0.70, 0.26]], [28.8, H_SCRAPE], [32.6, H_SCRAPE], [33.4, H_ICE], [37.0, H_ICE], [38.2, REST_A]];
+const KB = [[0, REST_B], [19.0, REST_B], [19.9, [-0.2, 1.18, 0.3]], [20.35, [-0.12, 1.26, 0.3], 'in'], [20.85, [0.08, 0.99, 0.38]], [21.4, [-0.06, 0.72, 0.26]], [27.8, [-0.06, 0.72, 0.26]],
+  [28.6, [-0.1, 0.85, 0.3]], [29.2, [-0.12, 1.0, 0.34]], [29.5, [-0.12, 1.0, 0.34]], [30.2, [0.10, 1.0, 0.34]], [30.8, [0.08, 1.12, 0.3]], [31.6, [-0.06, 0.74, 0.28]], [32.6, [-0.06, 0.74, 0.28]],
+  [33.4, [0.14, 0.97, 0.36]], [37.0, [0.14, 0.97, 0.36]], [37.7, [-0.3, 0.7, 0.2]], [38.3, [-0.5, 1.28, 0.12]], [40.2, [-0.5, 1.28, 0.12]]];
+function handA(t) {
+  const p = track(KA, t);
+  const w = walkAmp(t); p[2] += 0.16 * w * Math.sin(walkPhase(t) + Math.PI); p[1] += 0.02 * w;
+  const s = smooth(10.8, 11.1, t) * (1 - smooth(13.3, 13.7, t)); p[0] += 0.2 * s * Math.sin((t - 10.8) * 7); p[1] += 0.08 * s * Math.cos((t - 10.8) * 7);
+  const sh = smooth(21.6, 21.9, t) * (1 - smooth(27.5, 27.8, t)); p[0] += 0.025 * sh * Math.sin(t * 24); p[1] += 0.02 * sh * Math.cos(t * 27);
+  if (t > 14.8 && t < 20.8) { p[1] += 0.004 * Math.sin(t * 9); }
+  return V(p[0], p[1], p[2]);
+}
+function handB(t) {
+  const p = track(KB, t);
+  const w = walkAmp(t); p[2] += 0.16 * w * Math.sin(walkPhase(t)); p[1] += 0.02 * w;
+  const wv = smooth(38.5, 38.9, t); p[0] += 0.12 * wv * Math.sin(t * 9); p[1] += 0.05 * wv * Math.cos(t * 9);
+  return V(p[0], p[1], p[2]);
+}
+const swell = (t) => 1 + 1.3 * smooth(21.0, 26.0, t) - 1.1 * smooth(33.6, 37.0, t);
+const worldOf = (t, l) => l.clone().add(boyPos(t));
+
+// bee 1 path
+const SFC = V(SF.x, 0.98, SF.z + 0.18);
+const spl = new THREE.CatmullRomCurve3([SFC, V(3.6, 1.5, -0.7), V(2.6, 1.95, 0.6), V(1.4, 1.45, 1.6), V(2.2, 0.95, 1.2), V(1.1, 1.38, 0.4)], false, 'catmullrom', 0.5);
+const HC = V(0, 1.2, BOYZ);
+const E9 = spl.getPoint(1); const TH0 = Math.atan2(E9.x - HC.x, E9.z - HC.z), R0 = Math.hypot(E9.x - HC.x, E9.z - HC.z);
+const swatTimes = [11.6, 12.5, 13.4];
+function beeOrbit(t) {
+  const th = TH0 + 3.0 * (t - 9);
+  let r = lerp(R0, 0.66, smooth(9, 11.2, t));
+  for (const s of swatTimes) r += 0.55 * Math.exp(-(((t - s) / 0.2) ** 2));
+  r *= 1 - 0.35 * smooth(14.2, 16.6, t);
+  const y = lerp(E9.y, 1.32, smooth(9, 10.5, t)) + 0.12 * Math.sin(t * 3.1);
+  return V(HC.x + r * Math.sin(th), y, HC.z + r * Math.cos(th));
+}
+const beeLand = (t) => { const a = worldOf(t, handA(t)); a.y += 0.06 + 0.012 * Math.sin(t * 1.7); a.x += 0.025 * Math.sin(t * 1.7); a.z += 0.02 * Math.cos(t * 1.3); return a; };
+const G_DEAD = V(0.62, 0.075, 0.45), T_STING = 20.9, T_GROUND = 0.75;
+let P_STING = null;
+function beePos(t) {
+  if (t < 4) return SFC.clone();
+  if (t < 9) return spl.getPoint((t - 4) / 5);
+  if (t < T_STING) { const w = ease(clamp((t - 14.2) / 2.4, 0, 1)); return beeOrbit(t).lerp(beeLand(t), w); }
+  if (!P_STING) P_STING = beePos(T_STING - 1e-4);
+  const tau = t - T_STING, k = clamp(tau / T_GROUND, 0, 1), p = P_STING.clone();
+  p.x = lerp(p.x, G_DEAD.x, 1 - (1 - k) ** 2); p.z = lerp(p.z, G_DEAD.z, k);
+  p.y = Math.max(G_DEAD.y, P_STING.y - 0.5 * 3.4 * Math.min(tau, T_GROUND) ** 2);
+  const t2 = tau - T_GROUND; if (t2 > 0) p.y = G_DEAD.y + 0.13 * Math.abs(Math.sin(t2 * 7)) * Math.exp(-t2 * 3.4);
+  return p;
+}
+function bee2Pos(t) {
+  const o = V(SF.x + 0.62 * Math.cos(2.2 * t), 1.05 + 0.15 * Math.sin(3.1 * t), SF.z + 0.5 + 0.55 * Math.sin(2.2 * t));
+  return V(7.5, 2.6, -2.0).lerp(o, ease(clamp((t - 33) / 3.2, 0, 1)));
+}
+
+// faces and head look-at
+const faceAt = (t) => t < 9 ? 'smile' : t < 14 ? 'worry' : t < 17.4 ? 'curious' : t < 20.85 ? 'worry' : t < 27.8 ? 'pain' : t < 33.2 ? 'sad' : t < 37 ? 'relief' : 'smile';
+const LOOK = [[0, () => V(0.6, 1.1, 3)], [4.0, () => beePos(4.4)], [4.6, () => beePos(clampT(4.6))], [14.0, () => beeNow], [14.8, () => beeNow], [21.0, () => worldOf(21, handA(21))],
+  [23.4, () => handNowA], [24.2, () => G_DEAD], [27.0, () => G_DEAD], [27.8, () => handNowA], [33.0, () => handNowA], [36.3, () => bee2Now], [40.5, () => bee2Now]];
+const clampT = (t) => t;
+let beeNow = V(0, 1, 0), handNowA = V(0, 1, 0), bee2Now = V(3, 1, 0);
+function lookTarget(t) {
+  let i = 0; while (i < LOOK.length - 2 && t >= LOOK[i + 1][0]) i++;
+  const a = LOOK[i], b = LOOK[i + 1];
+  const k = smooth(b[0] - 0.6, b[0], t);
+  return a[1]().clone().lerp(b[1](), k);
+}
+
+// camera
+const CK = [
+  [0, [1.7, 0.95, 3.6], [-0.2, 0.85, -2.8]], [4.0, [1.6, 1.0, 3.5], [0.0, 0.85, -0.8]], [4.7, [2.0, 1.25, 4.2], [0.9, 1.2, -0.5]], [8.6, [2.3, 1.35, 4.0], [0.9, 1.25, 0.0]],
+  [9.8, [1.9, 1.4, 3.2], [0.0, 1.2, -0.5]], [13.8, [1.7, 1.3, 3.0], [0.0, 1.15, -0.5]], [15.3, [1.9, 1.2, 2.0], [0.1, 0.98, -0.1]], [20.6, [1.8, 1.2, 1.85], [0.08, 0.98, -0.1]],
+  [21.8, [1.9, 1.25, 2.3], [0.1, 0.92, -0.2]], [23.4, [1.9, 0.9, 2.0], [0.3, 0.55, 0.1]], [24.7, [1.7, 0.75, 2.3], [0.5, 0.38, 0.2]], [27.0, [1.7, 0.75, 2.3], [0.5, 0.38, 0.2]],
+  [28.4, [1.8, 1.2, 1.95], [0.05, 0.95, -0.1]], [32.5, [1.75, 1.2, 1.9], [0.05, 0.95, -0.1]], [34.0, [1.8, 1.15, 3.2], [0.1, 0.9, -0.4]], [37.0, [1.9, 1.2, 3.7], [0.3, 0.95, -0.5]], [40.0, [2.7, 1.35, 5.0], [1.0, 1.0, -0.9]]];
+const CKp = CK.map(([t, p, q]) => [t, p]), CKq = CK.map(([t, p, q]) => [t, q]);
+
+// ------------------------------------------------------------ captions
+const cap = document.getElementById('cap'), pop = document.getElementById('pop'), flash = document.getElementById('flash');
+const tmpQ = new THREE.Quaternion(), tmpV = V(0, 0, 0), tmpO = new THREE.Object3D();
+
+function renderAt(t) {
+  // boy
+  const bp = boyPos(t); boy.position.copy(bp);
+  boy.rotation.x = -0.14 * smooth(20.85, 21.1, t) * (1 - smooth(21.5, 22.6, t));
+  boyShadow.position.set(bp.x, 0.01, bp.z); boyShadow.scale.setScalar(1 - 0.35 * clamp(bp.y / 0.3, 0, 1));
+  const ph = walkPhase(t), wa = walkAmp(t);
+  legs[0].rotation.x = 0.7 * wa * Math.sin(ph); legs[1].rotation.x = -0.7 * wa * Math.sin(ph);
+  boy.position.y += 0.03 * wa * Math.abs(Math.sin(ph));
+  const hA = handA(t), hB = handB(t);
+  ik(armA, hA); ik(armB, hB);
+  const sw = swell(t); armA.hand.scale.setScalar(sw); skinA.color.setHex(SKIN).lerp(new THREE.Color(0xe0453a), clamp((sw - 1) / 1.3, 0, 1) * 0.85);
+  boy.updateMatrixWorld(true);
+  handNowA = armA.hand.getWorldPosition(V(0, 0, 0));
+
+  // head: look at target (smoothed by construction), blinks, face
+  const lt = lookTarget(t); const loc = boy.worldToLocal(lt.clone());
+  const dx = loc.x, dz = Math.max(loc.z, 0.05), dy = loc.y - 1.2;
+  const yaw = clamp(Math.atan2(dx, dz), -1.0, 1.0), pitch = clamp(-Math.atan2(dy, Math.hypot(dx, dz)), -0.6, 0.55);
+  head.rotation.set(pitch * 0.8 + 0.02 * Math.sin(t * 2.1), yaw * 0.85, 0.04 * Math.sin(t * 1.7) + (t > 21 && t < 27.8 ? 0.08 * Math.sin(t * 9) : 0));
+  facePlane.material.map = FACE[faceAt(t)];
+
+  // bee 1
+  beeNow = beePos(t);
+  const e1 = bee1; e1.g.visible = t >= 3.9;
+  e1.g.position.copy(beeNow);
+  const flyW = 1 - ease(clamp((t - 15.2) / 1.4, 0, 1));
+  if (t < T_STING) {
+    const nx = beePos(t + 0.04).sub(beePos(t - 0.04));
+    tmpO.position.copy(beeNow);
+    if (nx.length() > 1e-4) tmpO.lookAt(beeNow.clone().add(nx)); else tmpO.rotation.set(0, 0.4, 0);
+    tmpQ.copy(tmpO.quaternion);
+    const landQ = new THREE.Quaternion().setFromEuler(new THREE.Euler(-0.55 * smooth(20.3, 20.75, t), 0.5 + 0.2 * Math.sin(t * 1.1), 0));
+    e1.g.quaternion.copy(tmpQ).slerp(landQ, 1 - flyW);
+    const amp = t < 4.2 ? 0 : flyW * 0.8 + (1 - flyW) * (0.12 + 0.35 * smooth(20.0, 20.5, t));
+    for (const w of e1.wings) w.p.rotation.z = w.s * (0.25 + amp * Math.sin(t * 2 * Math.PI * 9.1));
+    e1.st.visible = true;
+  } else {
+    const tau = t - T_STING, k = ease(clamp(tau / T_GROUND, 0, 1));
+    e1.g.rotation.set(lerp(-0.5, 0.2 + Math.PI * 2, k), 0.6, lerp(0, Math.PI * 0.9 + Math.PI * 2, k));
+    for (const w of e1.wings) w.p.rotation.z = w.s * (0.7 + 0.5 * (1 - k));
+    e1.st.visible = false;
+  }
+  // bee 2 (near the sunflower, late)
+  bee2Now = bee2Pos(t);
+  bee2.g.visible = t >= 33; bee2.g.position.copy(bee2Now);
+  { const nx = bee2Pos(t + 0.04).sub(bee2Pos(t - 0.04)); tmpO.position.copy(bee2Now); tmpO.lookAt(bee2Now.clone().add(nx)); bee2.g.quaternion.copy(tmpO.quaternion);
+    for (const w of bee2.wings) w.p.rotation.z = w.s * (0.25 + 0.8 * Math.sin(t * 2 * Math.PI * 9.1 + 1)); }
+
+  // props
+  stingerG.visible = t >= T_STING && t < 31.0;
+  if (stingerG.visible) {
+    const hp = handNowA.clone(); hp.y += 0.06 * sw; hp.z += 0.015;
+    if (t >= 30.2) { const u = t - 30.2; hp.x += 0.5 * u; hp.y += 0.9 * u - 4.0 * u * u; hp.z += 0.2 * u; stingerG.rotation.z = u * 14; } else stingerG.rotation.z = 0;
+    stingerG.position.copy(hp);
+  }
+  cardMesh.visible = t >= 28.9 && t < 31.9;
+  if (cardMesh.visible) { const c = worldOf(t, hB); c.y += 0.045; c.x += 0.03; cardMesh.position.copy(c); cardMesh.rotation.set(0, 0.25, 0); }
+  iceMesh.visible = t >= 33.0 && t < 37.4;
+  if (iceMesh.visible) {
+    const aW = handNowA.clone(); aW.y += 0.05 + 0.07 * sw;
+    const bW = worldOf(t, hB); bW.y += 0.04;
+    iceMesh.position.copy(bW).lerp(aW, smooth(33.4, 34.0, t)); iceMesh.rotation.set(0, 0.2, 0.1);
+  }
+  const sp = t - T_STING;
+  for (const s of sparks) { s.m.visible = sp >= 0 && sp < 0.6; if (s.m.visible) { const q = P_STING || (P_STING = beePos(T_STING - 1e-4)); s.m.position.set(q.x + s.dir.x * sp, q.y + s.dir.y * sp - 3.5 * sp * sp, q.z + s.dir.z * sp); s.m.scale.setScalar(1 - sp / 0.6); } }
+
+  // clouds drift
+  for (const c of clouds) c.g.position.x = c.x0 + t * 0.35;
+
+  // camera
+  const cp = track(CKp, t), cq = track(CKq, t);
+  const shake = 0.05 * Math.exp(-Math.max(0, t - T_STING) * 5) * (t >= T_STING ? 1 : 0);
+  camera.position.set(cp[0] + shake * Math.sin(t * 61), cp[1] + shake * Math.sin(t * 73) + 0.012 * Math.sin(t * 1.3), cp[2] + shake * 0.4 * Math.sin(t * 47));
+  camera.lookAt(cq[0], cq[1], cq[2]);
+  camera.updateMatrixWorld();
+  renderer.render(scene, camera);
+
+  // captions + overlays
+  let txt = '';
+  for (const [a, b, s] of SPEC.caps) if (t >= a && t < b) txt = s;
+  cap.textContent = txt; cap.style.visibility = txt ? 'visible' : 'hidden';
+  const pp = t - 21.0; pop.style.visibility = (pp >= 0 && pp < 1.3) ? 'visible' : 'hidden';
+  pop.style.transform = `scale(${(0.5 + 0.7 * Math.min(1, pp / 0.14)) * (pp > 0.9 ? 1 - (pp - 0.9) / 0.4 : 1)}) rotate(${-6 + 5 * Math.sin(t * 30)}deg)`;
+  flash.style.opacity = t >= T_STING - 0.1 && t < 21.7 ? (0.9 * Math.exp(-Math.max(0, t - 20.95) * 9)).toFixed(3) : '0';
+}
+window.addEventListener('hf-seek', (e) => renderAt(e.detail.time));
+renderAt(window.__hfThreeTime || 0);
+</script>
+</div>
+</body></html>
